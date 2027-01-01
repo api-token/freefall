@@ -5104,6 +5104,8 @@ struct BarApp {
     background: bool,
     /// Opened from the background for one approval, so it closes once that is answered.
     close_after_confirm: bool,
+    /// The window is on its way back to the background, which handles any further events.
+    closing: bool,
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
@@ -5189,6 +5191,7 @@ impl BarApp {
             quitting: false,
             background: false,
             close_after_confirm: false,
+            closing: false,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
@@ -5293,6 +5296,7 @@ impl BarApp {
 
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
         if self.background && !visible {
+            self.closing = true;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
@@ -5329,9 +5333,7 @@ impl BarApp {
             }
             return;
         };
-        // A background window that is already closing leaves a new approval to the next one.
-        let closing = self.background && !self.state.bar_visible;
-        if closing || self.last_confirm_id.as_ref() == Some(&req.command_id) {
+        if self.closing || self.last_confirm_id.as_ref() == Some(&req.command_id) {
             return;
         }
         self.last_confirm_id = Some(req.command_id.clone());
@@ -5389,7 +5391,9 @@ impl BarApp {
         {
             self.state.bar_visible = visible;
         }
-        while let Ok(event) = self.events.try_recv() {
+        while !self.closing
+            && let Ok(event) = self.events.try_recv()
+        {
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
             }
@@ -10438,6 +10442,9 @@ impl eframe::App for BarApp {
                 *slot = Some(ctx.clone());
             }
         }
+        if self.background && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            self.closing = true;
+        }
         self.drain_events(ctx);
         self.show_for_confirm(ctx);
         self.poll_usage(ctx);
@@ -10487,8 +10494,7 @@ impl eframe::App for BarApp {
 
         #[cfg(target_os = "linux")]
         if let Some(WaylandBar::Hyprland(placement)) = &mut self.wayland_bar
-            // Here a hidden window is closing, so there is nothing to park.
-            && (self.state.bar_visible || !self.background)
+            && !self.closing
         {
             placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
         }
@@ -10912,7 +10918,10 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     let event_loop_builder = None;
     let ui_result = if background {
         #[cfg(target_os = "linux")]
-        background::run(host, opts.toggle, &runtime, &repaint);
+        {
+            background::run(host, opts.toggle, &runtime, &repaint)
+        }
+        #[cfg(not(target_os = "linux"))]
         Ok(())
     } else {
         open_window(

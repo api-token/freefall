@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::{Context as _, Result};
 use eframe::egui;
 use tokio::{runtime::Handle, sync::oneshot};
 use wayland_client::Connection;
@@ -163,17 +164,21 @@ pub(super) fn run(
     start_session: bool,
     runtime: &Handle,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
-) {
-    let pill = Pill::start(runtime);
+) -> Result<()> {
     let (alive, mut compositor) = oneshot::channel();
-    // Held until the end on X11, which has nothing to watch. Quits if Wayland is unreachable.
+    // Held until the end on X11, which has nothing to watch.
     let _alive = match Connection::connect_to_env() {
         Ok(conn) => {
             watch_compositor(conn, alive);
             None
         }
-        Err(_) => (!is_wayland_window_session()).then_some(alive),
+        Err(err) if is_wayland_window_session() => {
+            host.tray.shutdown();
+            return Err(err).context("Could not reach the Wayland compositor");
+        }
+        Err(_) => Some(alive),
     };
+    let pill = Pill::start(runtime);
     if start_session {
         host.apply(BarEvent::Tray(TrayCommand::ToggleSession));
     }
@@ -193,11 +198,12 @@ pub(super) fn run(
         *repaint.lock().unwrap() = None;
         match slot.take() {
             Some(returned) if !returned.quitting => host = returned,
-            _ => return,
+            _ => return Ok(()),
         }
     }
     let _ = host.actions.send(BarAction::Shutdown);
     host.tray.shutdown();
+    Ok(())
 }
 
 #[cfg(test)]
