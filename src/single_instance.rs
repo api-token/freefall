@@ -17,9 +17,41 @@ use tokio::runtime::Handle;
 use crate::config::{CONFIG_TOML_NAME, LEGACY_JSON_NAME, default_config_dir};
 use crate::options::Options;
 
-const ACTIVATE_CMD: &[u8] = b"show\n";
 const ACTIVATE_ACK: &[u8] = b"ok\n";
 const DEFAULT_INSTANCE_KEY: &str = "bar";
+
+/// What a second `--bar` launch asks of the running instance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Show and focus the control bar.
+    Show,
+    /// Start or stop a session without showing anything else (`--toggle`).
+    Toggle,
+    /// Leave the instance as it is (`--background`).
+    Keep,
+}
+
+impl Request {
+    const ALL: [Self; 3] = [Self::Show, Self::Toggle, Self::Keep];
+
+    fn command(self) -> &'static [u8] {
+        match self {
+            Self::Show => b"show\n",
+            Self::Toggle => b"toggle\n",
+            Self::Keep => b"keep\n",
+        }
+    }
+
+    /// Anything unknown shows the bar, as every signal did before requests were told apart.
+    fn parse(command: &[u8]) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|request| request.command() == command)
+            .unwrap_or(Self::Show)
+    }
+}
+
+type OnRequest = Arc<dyn Fn(Request) + Send + Sync>;
 
 /// Outcome of attempting to acquire the single-instance guard for `--bar`.
 pub enum AcquireOutcome {
@@ -167,29 +199,41 @@ pub(crate) fn unix_runtime_dir_from(
 }
 
 /// Acquire the single-instance guard for a `--bar` launch.
-pub fn acquire_bar(opts: &Options, runtime: &Handle) -> Result<AcquireOutcome> {
+pub fn acquire_bar(opts: &Options, runtime: &Handle, request: Request) -> Result<AcquireOutcome> {
     let key = bar_instance_key(opts);
-    acquire_with_key(&key, runtime)
+    acquire_with_key(&key, runtime, request)
 }
 
 #[cfg(unix)]
-pub(crate) fn acquire_with_key(key: &str, _runtime: &Handle) -> Result<AcquireOutcome> {
+pub(crate) fn acquire_with_key(
+    key: &str,
+    _runtime: &Handle,
+    request: Request,
+) -> Result<AcquireOutcome> {
     let uid = rustix::process::getuid().as_raw();
     let dir = unix_runtime_dir_from(
         std::env::var_os("XDG_RUNTIME_DIR").as_deref(),
         &std::env::temp_dir(),
         uid,
     );
-    unix_impl::acquire_in_dir(&dir, key)
+    unix_impl::acquire_in_dir(&dir, key, request)
 }
 
 #[cfg(windows)]
-pub(crate) fn acquire_with_key(key: &str, runtime: &Handle) -> Result<AcquireOutcome> {
-    windows_impl::acquire_with_key(key, runtime)
+pub(crate) fn acquire_with_key(
+    key: &str,
+    runtime: &Handle,
+    request: Request,
+) -> Result<AcquireOutcome> {
+    windows_impl::acquire_with_key(key, runtime, request)
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn acquire_with_key(_key: &str, _runtime: &Handle) -> Result<AcquireOutcome> {
+pub(crate) fn acquire_with_key(
+    _key: &str,
+    _runtime: &Handle,
+    _request: Request,
+) -> Result<AcquireOutcome> {
     Ok(AcquireOutcome::Primary(InstanceGuard {}))
 }
 
@@ -208,11 +252,7 @@ pub struct InstanceGuard {}
 
 impl InstanceGuard {
     /// Start serving activation signals from future secondary launches.
-    pub fn start_listener(
-        &mut self,
-        runtime: &Handle,
-        on_activate: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<()> {
+    pub fn start_listener(&mut self, runtime: &Handle, on_activate: OnRequest) -> Result<()> {
         #[cfg(unix)]
         {
             self.inner.start_listener(runtime, on_activate)
@@ -236,7 +276,6 @@ mod unix_impl {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::{Context, Result, anyhow, bail};
@@ -245,7 +284,7 @@ mod unix_impl {
     use tokio::runtime::Handle;
     use tokio::task::JoinHandle;
 
-    use super::{ACTIVATE_ACK, ACTIVATE_CMD, AcquireOutcome, InstanceGuard};
+    use super::{ACTIVATE_ACK, AcquireOutcome, InstanceGuard, OnRequest, Request};
 
     // Linux `sockaddr_un.sun_path` is 108 bytes including trailing NUL.
     const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
@@ -273,7 +312,7 @@ mod unix_impl {
         pub(super) fn start_listener(
             &mut self,
             runtime: &Handle,
-            on_activate: Arc<dyn Fn() + Send + Sync>,
+            on_activate: OnRequest,
         ) -> Result<()> {
             let Some(std_listener) = self.listener.take() else {
                 return Ok(());
@@ -289,15 +328,17 @@ mod unix_impl {
                     let on_activate = on_activate.clone();
                     tokio::spawn(async move {
                         let mut buf = [0u8; 64];
-                        let _ = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
-                            .await;
+                        let read =
+                            tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
+                                .await;
+                        let len = read.ok().and_then(Result::ok).unwrap_or(0);
                         let _ = tokio::time::timeout(
                             Duration::from_secs(1),
                             stream.write_all(ACTIVATE_ACK),
                         )
                         .await;
                         let _ = stream.shutdown().await;
-                        on_activate();
+                        on_activate(Request::parse(&buf[..len]));
                     });
                 }
             });
@@ -396,7 +437,7 @@ mod unix_impl {
         }))
     }
 
-    fn signal_existing(sock_path: &Path) -> Result<()> {
+    fn signal_existing(sock_path: &Path, request: Request) -> Result<()> {
         let mut last_err = None;
         for attempt in 0..20 {
             match StdUnixStream::connect(sock_path) {
@@ -404,7 +445,7 @@ mod unix_impl {
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
                     stream
-                        .write_all(ACTIVATE_CMD)
+                        .write_all(request.command())
                         .context("Sending activation command to existing bar")?;
                     let _ = stream.flush();
                     let mut ack = [0u8; 16];
@@ -428,7 +469,11 @@ mod unix_impl {
         ))
     }
 
-    pub(crate) fn acquire_in_dir(preferred_dir: &Path, key: &str) -> Result<AcquireOutcome> {
+    pub(crate) fn acquire_in_dir(
+        preferred_dir: &Path,
+        key: &str,
+        request: Request,
+    ) -> Result<AcquireOutcome> {
         let dir = resolve_socket_dir(preferred_dir, key)?;
         let lock_path = dir.join(format!("{key}.lock"));
         let sock_path = dir.join(format!("{key}.sock"));
@@ -445,7 +490,7 @@ mod unix_impl {
         match lock_file.try_lock() {
             Ok(()) => bind_primary(lock_file, sock_path),
             Err(TryLockError::WouldBlock) => {
-                if signal_existing(&sock_path).is_ok() {
+                if signal_existing(&sock_path, request).is_ok() {
                     return Ok(AcquireOutcome::ActivatedExisting);
                 }
                 // The prior primary may have been exiting while we retried; try once more.
@@ -470,7 +515,6 @@ mod unix_impl {
 mod windows_impl {
     use std::fs::OpenOptions;
     use std::io::{ErrorKind, Read, Write};
-    use std::sync::Arc;
     use std::time::Duration;
 
     use anyhow::{Context, Result, anyhow};
@@ -484,7 +528,7 @@ mod windows_impl {
     use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
-    use super::{ACTIVATE_ACK, ACTIVATE_CMD, AcquireOutcome, InstanceGuard};
+    use super::{ACTIVATE_ACK, AcquireOutcome, InstanceGuard, OnRequest, Request};
 
     const ERROR_PIPE_BUSY: i32 = 231;
 
@@ -524,7 +568,7 @@ mod windows_impl {
         pub(super) fn start_listener(
             &mut self,
             runtime: &Handle,
-            on_activate: Arc<dyn Fn() + Send + Sync>,
+            on_activate: OnRequest,
         ) -> Result<()> {
             let Some(mut server) = self.initial_pipe.take() else {
                 return Ok(());
@@ -547,8 +591,9 @@ mod windows_impl {
                     tokio::spawn(async move {
                         let mut pipe = connected;
                         let mut buf = [0u8; 64];
-                        let _ =
+                        let read =
                             tokio::time::timeout(Duration::from_secs(1), pipe.read(&mut buf)).await;
+                        let len = read.ok().and_then(Result::ok).unwrap_or(0);
                         let _ = tokio::time::timeout(
                             Duration::from_secs(1),
                             pipe.write_all(ACTIVATE_ACK),
@@ -556,7 +601,7 @@ mod windows_impl {
                         .await;
                         let _ = pipe.flush().await;
                         drop(pipe);
-                        on_activate();
+                        on_activate(Request::parse(&buf[..len]));
                     });
                 }
             });
@@ -575,7 +620,7 @@ mod windows_impl {
         if ok != 0 { session_id } else { 0 }
     }
 
-    fn signal_existing(pipe_name: &str) -> Result<()> {
+    fn signal_existing(pipe_name: &str, request: Request) -> Result<()> {
         // Permit the existing bar process to bring itself to the foreground.
         unsafe {
             let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -585,7 +630,7 @@ mod windows_impl {
         for attempt in 0..20 {
             match OpenOptions::new().read(true).write(true).open(pipe_name) {
                 Ok(mut pipe) => {
-                    pipe.write_all(ACTIVATE_CMD)
+                    pipe.write_all(request.command())
                         .context("Sending activation signal to existing bar")?;
                     let _ = pipe.flush();
                     let mut ack = [0u8; 16];
@@ -612,7 +657,11 @@ mod windows_impl {
         ))
     }
 
-    pub(crate) fn acquire_with_key(key: &str, runtime: &Handle) -> Result<AcquireOutcome> {
+    pub(crate) fn acquire_with_key(
+        key: &str,
+        runtime: &Handle,
+        request: Request,
+    ) -> Result<AcquireOutcome> {
         let mutex_name = format!("Local\\freefall-{key}");
         let pipe_name = format!(r"\\.\pipe\freefall-s{}-{key}", current_session_id());
         let wide_mutex = to_wide(&mutex_name);
@@ -627,7 +676,7 @@ mod windows_impl {
 
         if already_exists {
             drop(owned);
-            signal_existing(&pipe_name)?;
+            signal_existing(&pipe_name, request)?;
             return Ok(AcquireOutcome::ActivatedExisting);
         }
 
@@ -750,6 +799,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn requests_survive_the_wire_and_unknown_ones_show_the_bar() {
+        for request in Request::ALL {
+            assert_eq!(Request::parse(request.command()), request);
+        }
+        assert_eq!(Request::parse(b""), Request::Show);
+        assert_eq!(Request::parse(b"later\n"), Request::Show);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn unix_guard_blocks_duplicate_signals_primary_and_recovers_stale_socket() -> Result<()> {
@@ -765,7 +823,7 @@ mod tests {
         assert!(stale_sock.exists());
 
         // Primary recovers the stale socket cleanly.
-        let mut guard = match unix_impl::acquire_in_dir(&dir, "bar")? {
+        let mut guard = match unix_impl::acquire_in_dir(&dir, "bar", Request::Show)? {
             AcquireOutcome::Primary(g) => g,
             AcquireOutcome::ActivatedExisting => panic!("expected primary acquisition"),
         };
@@ -773,16 +831,18 @@ mod tests {
         let counter = activations.clone();
         guard.start_listener(
             &runtime,
-            Arc::new(move || {
+            Arc::new(move |request| {
+                assert_eq!(request, Request::Toggle);
                 counter.fetch_add(1, Ordering::SeqCst);
             }),
         )?;
 
         // Secondary launch activates the existing instance instead of starting a duplicate.
         let dir_for_second = dir.clone();
-        let second =
-            tokio::task::spawn_blocking(move || unix_impl::acquire_in_dir(&dir_for_second, "bar"))
-                .await??;
+        let second = tokio::task::spawn_blocking(move || {
+            unix_impl::acquire_in_dir(&dir_for_second, "bar", Request::Toggle)
+        })
+        .await??;
         assert!(matches!(second, AcquireOutcome::ActivatedExisting));
 
         // Wait briefly for the async listener to invoke the callback.
@@ -795,14 +855,14 @@ mod tests {
         assert_eq!(activations.load(Ordering::SeqCst), 1);
 
         // A distinct config scope can acquire independently alongside the first.
-        let other = unix_impl::acquire_in_dir(&dir, "bar-other")?;
+        let other = unix_impl::acquire_in_dir(&dir, "bar-other", Request::Show)?;
         assert!(matches!(other, AcquireOutcome::Primary(_)));
 
         // Dropping the primary releases the lock and cleans up its socket.
         drop(guard);
         assert!(!dir.join("bar.sock").exists());
 
-        let reacquired = unix_impl::acquire_in_dir(&dir, "bar")?;
+        let reacquired = unix_impl::acquire_in_dir(&dir, "bar", Request::Show)?;
         assert!(matches!(reacquired, AcquireOutcome::Primary(_)));
         Ok(())
     }
@@ -813,7 +873,7 @@ mod tests {
         let key = format!("test-{}", uuid::Uuid::new_v4());
         let runtime = Handle::current();
 
-        let mut guard = match windows_impl::acquire_with_key(&key, &runtime)? {
+        let mut guard = match windows_impl::acquire_with_key(&key, &runtime, Request::Show)? {
             AcquireOutcome::Primary(g) => g,
             AcquireOutcome::ActivatedExisting => panic!("expected primary acquisition"),
         };
@@ -821,7 +881,8 @@ mod tests {
         let counter = activations.clone();
         guard.start_listener(
             &runtime,
-            Arc::new(move || {
+            Arc::new(move |request| {
+                assert_eq!(request, Request::Toggle);
                 counter.fetch_add(1, Ordering::SeqCst);
             }),
         )?;
@@ -829,7 +890,7 @@ mod tests {
         let key_for_second = key.clone();
         let rt_for_second = runtime.clone();
         let second = tokio::task::spawn_blocking(move || {
-            windows_impl::acquire_with_key(&key_for_second, &rt_for_second)
+            windows_impl::acquire_with_key(&key_for_second, &rt_for_second, Request::Toggle)
         })
         .await??;
         assert!(matches!(second, AcquireOutcome::ActivatedExisting));
@@ -845,7 +906,7 @@ mod tests {
         drop(guard);
         // Let the aborted listener task drop its NamedPipeServer on this single-threaded runtime.
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let reacquired = windows_impl::acquire_with_key(&key, &runtime)?;
+        let reacquired = windows_impl::acquire_with_key(&key, &runtime, Request::Show)?;
         assert!(matches!(reacquired, AcquireOutcome::Primary(_)));
         Ok(())
     }
