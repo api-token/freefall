@@ -1505,8 +1505,6 @@ enum BarEvent {
     SignInCancelled,
     /// Another `freefall --bar` launch asked this instance to show and focus its window.
     Activate,
-    /// A `--toggle` launch asked this instance to start or stop a session.
-    ToggleSession,
     #[cfg(any(windows, test))]
     Hotkey(i32, isize),
     /// Action triggered from the desktop system tray icon or menu.
@@ -1613,7 +1611,7 @@ impl BarState {
         Self::with_compositor(opts, compositor)
     }
 
-    /// The state of a newly launched bar, with its first actions sent to the driver.
+    /// The state of a newly launched bar. Asks the driver for the audio devices.
     fn start(opts: Options, actions: &mpsc::UnboundedSender<BarAction>) -> Self {
         let mut state = Self::new(opts);
         #[cfg(windows)]
@@ -1624,9 +1622,6 @@ impl BarState {
         }
         state.audio_devices_loading = true;
         let _ = actions.send(BarAction::RefreshAudioDevices);
-        if let Some(action) = state.initial_action() {
-            let _ = actions.send(action);
-        }
         state
     }
 
@@ -2437,11 +2432,9 @@ impl BarState {
         Some(BarAction::Disconnect)
     }
 
-    /// Action to dispatch immediately when the bar opens (for `--auto-connect`). In the background,
-    /// only `--toggle` connects.
+    /// Action to dispatch immediately when the bar opens (for `--auto-connect`).
     pub fn initial_action(&mut self) -> Option<BarAction> {
-        let background = self.base_opts.background || self.base_opts.toggle;
-        if self.base_opts.auto_connect() && !background {
+        if self.base_opts.auto_connect() {
             self.connect_action()
         } else {
             None
@@ -3147,9 +3140,6 @@ impl BarState {
                 });
             }
             BarEvent::Activate => return Some(self.handle_activate()),
-            BarEvent::ToggleSession => {
-                return Some(self.handle_tray_command(TrayCommand::ToggleSession));
-            }
             BarEvent::Tray(cmd) => return Some(self.handle_tray_command(cmd)),
             BarEvent::UpdateCheckResult { manual, result } => match result {
                 Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
@@ -5339,7 +5329,9 @@ impl BarApp {
             }
             return;
         };
-        if self.last_confirm_id.as_ref() == Some(&req.command_id) {
+        // A background window that is already closing leaves a new approval to the next one.
+        let closing = self.background && !self.state.bar_visible;
+        if closing || self.last_confirm_id.as_ref() == Some(&req.command_id) {
             return;
         }
         self.last_confirm_id = Some(req.command_id.clone());
@@ -10736,13 +10728,17 @@ fn open_window(
                 window.set_border_color(None);
             }
             let Host {
-                state,
+                mut state,
                 actions,
                 events,
                 tray,
                 last_confirm_id,
                 ..
             } = slot.take().context("The control bar is already open")?;
+            // In the background only `--toggle` connects.
+            if !background && let Some(action) = state.initial_action() {
+                let _ = actions.send(action);
+            }
             configure_visuals(
                 &cc.egui_ctx,
                 &Palette::for_theme(state.base_opts.bar_theme()),
@@ -10861,7 +10857,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
             Arc::new(move |request| {
                 let event = match request {
                     Request::Show => BarEvent::Activate,
-                    Request::Toggle => BarEvent::ToggleSession,
+                    Request::Toggle => BarEvent::Tray(TrayCommand::ToggleSession),
                     Request::Keep => return,
                 };
                 emit(&activate_tx, &activate_repaint, event);

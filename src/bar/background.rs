@@ -14,12 +14,13 @@ use eframe::egui;
 use tokio::{runtime::Handle, sync::oneshot};
 use wayland_client::Connection;
 
-use super::{BarAction, BarEvent, BarState, Host, open_window};
+use super::{BarAction, BarEvent, BarState, Host, is_wayland_window_session, open_window};
 use crate::{
     auth::SignInProgress,
     ink::Tone,
     pill::{Pill, View},
     session::ConnectionState,
+    tray::TrayCommand,
 };
 
 const NOTICE_DURATION: Duration = Duration::from_secs(6);
@@ -35,7 +36,8 @@ enum Next {
 /// Keeps the reason a session failed on screen for a moment. Problems outside a session stay quiet.
 #[derive(Default)]
 struct Notice {
-    last_active: Option<Instant>,
+    active: bool,
+    ended: Option<Instant>,
     seen: String,
     shown: Option<(String, Instant)>,
 }
@@ -43,16 +45,19 @@ struct Notice {
 impl Notice {
     fn observe(&mut self, state: &BarState, now: Instant) {
         if state.is_active() {
-            self.last_active = Some(now);
+            self.active = true;
             self.shown = None;
             self.seen.clear();
             return;
+        }
+        if std::mem::take(&mut self.active) {
+            self.ended = Some(now);
         }
         let failed = matches!(state.status_tone, Tone::Warning | Tone::Error);
         if failed
             && state.status_line != self.seen
             && self
-                .last_active
+                .ended
                 .is_some_and(|at| now.saturating_duration_since(at) < NOTICE_GRACE)
         {
             self.seen.clone_from(&state.status_line);
@@ -90,16 +95,16 @@ impl Host {
         }
     }
 
-    /// Apply an event. Approvals and sign-in codes need the window, which the pill cannot replace.
-    /// Each asks once, so closing the window on one keeps it closed.
+    /// Apply an event. Approvals, sign-in codes and sign-in errors need the window, which the pill
+    /// cannot replace. Each asks once, so closing the window on one keeps it closed.
     fn handle(&mut self, event: BarEvent) -> Option<Next> {
-        let sign_in_code = matches!(
+        let sign_in = matches!(
             event,
-            BarEvent::SignInProgress(SignInProgress::DeviceCode { .. })
+            BarEvent::SignInProgress(SignInProgress::DeviceCode { .. }) | BarEvent::SignInFailed(_)
         );
         let next = self.apply(event);
         let new_confirm = self.take_new_confirm();
-        next.or_else(|| (sign_in_code || new_confirm).then_some(Next::OpenWindow))
+        next.or_else(|| (sign_in || new_confirm).then_some(Next::OpenWindow))
     }
 
     fn take_new_confirm(&mut self) -> bool {
@@ -116,6 +121,10 @@ impl Host {
     async fn wait(&mut self, pill: &Pill, compositor: &mut oneshot::Receiver<()>) -> Next {
         let mut notice = Notice::default();
         let mut last_tray = None;
+        // One may have arrived while the window was closing.
+        if self.take_new_confirm() {
+            return Next::OpenWindow;
+        }
         loop {
             notice.observe(&self.state, Instant::now());
             pill.show(view(&self.state, &notice));
@@ -157,16 +166,16 @@ pub(super) fn run(
 ) {
     let pill = Pill::start(runtime);
     let (alive, mut compositor) = oneshot::channel();
-    // Held until the end on X11, which has nothing to watch.
+    // Held until the end on X11, which has nothing to watch. Quits if Wayland is unreachable.
     let _alive = match Connection::connect_to_env() {
         Ok(conn) => {
             watch_compositor(conn, alive);
             None
         }
-        Err(_) => Some(alive),
+        Err(_) => (!is_wayland_window_session()).then_some(alive),
     };
     if start_session {
-        host.apply(BarEvent::ToggleSession);
+        host.apply(BarEvent::Tray(TrayCommand::ToggleSession));
     }
     loop {
         host.state.bar_visible = false;
@@ -197,12 +206,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::{
-        bar::ConfirmRequest,
-        options::Options,
-        session::SessionEvent,
-        tray::{TrayCommand, TrayHandle},
-    };
+    use crate::{bar::ConfirmRequest, options::Options, session::SessionEvent, tray::TrayHandle};
 
     fn host() -> (Host, mpsc::UnboundedReceiver<BarAction>) {
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--background"]);
@@ -227,7 +231,7 @@ mod tests {
         let (mut host, mut sent) = host();
         assert_eq!(view(&host.state, &Notice::default()), View::Hidden);
 
-        assert_eq!(host.apply(BarEvent::ToggleSession), None);
+        assert_eq!(host.apply(BarEvent::Tray(TrayCommand::ToggleSession)), None);
         assert!(matches!(sent.try_recv(), Ok(BarAction::Connect { .. })));
         assert_eq!(view(&host.state, &Notice::default()), View::Connecting);
 
@@ -244,7 +248,7 @@ mod tests {
             View::Live { level: None }
         );
 
-        assert_eq!(host.apply(BarEvent::ToggleSession), None);
+        assert_eq!(host.apply(BarEvent::Tray(TrayCommand::ToggleSession)), None);
         assert!(matches!(sent.try_recv(), Ok(BarAction::Disconnect)));
         assert_eq!(view(&host.state, &Notice::default()), View::Hidden);
     }

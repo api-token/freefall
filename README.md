@@ -245,23 +245,6 @@ freefall.exe --mode windows --bar
 - Pass `--bar-theme dark` for dark mode (or switch live in **Settings**).
 - For square corners on Linux or Windows, set `bar_corner_radius = 0` at the top level of `config.toml` and click **Reload** in **Settings**. Use a whole number from 0 to 25 logical pixels. The default of 25 gives the collapsed bar fully rounded ends. The expanded bar uses the same radius. Controls keep their own shapes.
 
-#### Run in the background with a tiny pill (Linux)
-
-```sh
-freefall --mode linux --bar --toggle
-```
-
-Bind this to a key. The first press starts Freefall in the background and connects. Each later press stops or starts a session. For example, in `hyprland.conf`:
-
-```ini
-bind = SUPER SHIFT, F, exec, freefall --mode linux --bar --toggle
-```
-
-- Nothing is on screen between sessions. During one, a 56×22 pill sits at the bottom center of the focused monitor, with pulsing dots while connecting and live microphone levels once connected. A failed session shows its error there for six seconds.
-- The pill takes no focus and lets clicks through. It is not a window, so a "close active window" shortcut never reaches it. It needs a compositor with wlr-layer-shell, such as Hyprland or Sway; GNOME has none, so sessions run there without it.
-- Open the full controls from the tray icon or with `freefall --mode linux --bar`. Minimizing them with **−** or your close-window shortcut returns to the background. They also open when an action needs your approval or sign-in needs a code. **×** and the tray menu quit Freefall.
-- To have Freefall ready before the first press, run `freefall --mode linux --bar --background` at login. It starts without connecting, even with auto-connect on.
-
 Add `--idle-timeout 180` to disconnect after three minutes of inactivity and leave the bar ready to reconnect. The timer starts when the session connects. Speech in either direction, input in the bar, messages and Skydive actions restart it. The countdown pauses while an action runs. Screen updates, shared system audio and wait commands do not extend the session. Speech detection runs locally on existing audio streams and works with Wake off.
 
 The idle timer is disabled by default. If you also set `--timeout`, it still limits the total session length.
@@ -278,6 +261,23 @@ a headless Chrome or Edge instance with a temporary profile and closes it on
 **Stop**. The bar still handles typing, overlays and confirmations. Microphone,
 system audio, wake word and remote audio playback are unavailable in this mode.
 Omit `--transport chrome` to return to the default Rust peer.
+
+#### Run in the background with a tiny pill (Linux)
+
+```sh
+freefall --mode linux --bar --toggle
+```
+
+Bind this to a key. The first press starts Freefall in the background and connects. Each later press stops or starts a session with the options Freefall was started with. For example, in `hyprland.conf`:
+
+```ini
+bind = SUPER SHIFT, F, exec, freefall --mode linux --bar --toggle
+```
+
+- Nothing is on screen between sessions. During one, a 56×22 pill sits at the bottom center of the focused monitor, with pulsing dots while connecting and live microphone levels once connected. A failed session shows its error there for six seconds.
+- The pill takes no focus and lets clicks through. It is not a window, so a "close active window" shortcut never reaches it. It needs a compositor with wlr-layer-shell, such as Hyprland or Sway; GNOME and X11 have none, so sessions run there without it.
+- Open the full controls from the tray icon or with `freefall --mode linux --bar`. Minimizing them with **−** or your close-window shortcut returns to the background. They also open when an action needs your approval or sign-in needs a code or fails. **×** and the tray menu quit Freefall.
+- To have Freefall ready before the first press, run `freefall --mode linux --bar --background` at login. It starts without connecting, even with auto-connect on.
 
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 
