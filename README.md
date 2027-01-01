@@ -262,6 +262,23 @@ a headless Chrome or Edge instance with a temporary profile and closes it on
 system audio, wake word and remote audio playback are unavailable in this mode.
 Omit `--transport chrome` to return to the default Rust peer.
 
+#### Run in the background with a tiny pill (Linux, Wayland)
+
+```sh
+freefall --mode linux --bar --toggle
+```
+
+Bind this to a key. The first press starts Freefall in the background and connects. Each later press stops or starts a session with the options Freefall was started with. For example, in `hyprland.conf`:
+
+```ini
+bind = SUPER SHIFT, F, exec, freefall --mode linux --bar --toggle
+```
+
+- Nothing is on screen between sessions. During one, a 56×22 pill sits at the bottom center of the focused monitor, with pulsing dots while connecting and live microphone levels once connected. A failed session shows its error there for six seconds.
+- The pill takes no focus and lets clicks through. It is not a window, so a "close active window" shortcut never reaches it. It needs a compositor with wlr-layer-shell, such as Hyprland or Sway; GNOME has none, so sessions run there without it. X11 sessions are not supported.
+- Open the full controls from the tray icon or with `freefall --mode linux --bar`. Minimizing them with **−** or your close-window shortcut returns to the background. They also open when an action needs your approval or sign-in needs a code or fails. **×** and the tray menu quit Freefall.
+- To have Freefall ready before the first press, run `freefall --mode linux --bar --background` at login. It starts without connecting, even with auto-connect on. Usage reminders appear only while the controls are open.
+
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 
 ```sh

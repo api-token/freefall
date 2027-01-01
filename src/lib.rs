@@ -32,6 +32,8 @@ pub mod native;
 pub mod options;
 mod overlay;
 #[cfg(target_os = "linux")]
+mod pill;
+#[cfg(target_os = "linux")]
 pub use overlay::WaylandOutputs;
 mod platform;
 mod process;

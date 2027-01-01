@@ -288,6 +288,15 @@ pub struct Options {
     /// Color scheme for --bar (defaults to config.toml or light).
     #[arg(long, value_enum, requires = "bar")]
     bar_theme: Option<BarTheme>,
+    /// Keep --bar out of sight on Linux with Wayland: no window, only a tiny click-through pill at
+    /// the bottom of the screen during a session. Open the full controls from the tray or with a
+    /// plain --bar.
+    #[arg(long, requires = "bar", conflicts_with = "allow_multiple")]
+    pub background: bool,
+    /// Start or stop a session in the running --bar instance, or launch one with --background and
+    /// connect. Made for a compositor key binding.
+    #[arg(long, requires = "bar", conflicts_with = "allow_multiple")]
+    pub toggle: bool,
     /// Allow launching another --bar instance alongside an already-running one.
     #[arg(long)]
     pub allow_multiple: bool,
@@ -1126,6 +1135,10 @@ impl Options {
             );
         }
         ensure!(!(self.demo && self.bar), "Choose either --demo or --bar");
+        ensure!(
+            cfg!(target_os = "linux") || !(self.background || self.toggle),
+            "--background and --toggle are available on Linux only"
+        );
         ensure!(
             !self.demo || (!self.probe && !self.ui && !self.interactive),
             "--demo cannot be combined with --probe, --ui, or --interactive"

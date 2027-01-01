@@ -2,9 +2,11 @@
 //! Drives Freefall's native Rust WebRTC pipeline and desktop click-through overlay
 //! directly, without requiring Chrome.
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io::Write,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -42,7 +44,7 @@ use crate::{
     protocol::{ProbeReport, ProbeSeverity, Screen, Trace},
     renderer::Renderer,
     session::{ConfirmRequest, ConnectionState, ControlCommand, PlannerStatus, SessionEvent},
-    single_instance::{self, AcquireOutcome},
+    single_instance::{self, AcquireOutcome, Request},
     tray::{TrayCommand, TrayHandle, TrayState},
     update::{
         self, AUTO_CHECK_INITIAL_DELAY, AUTO_CHECK_INTERVAL, ApplyOutcome, CURRENT_VERSION,
@@ -52,6 +54,8 @@ use crate::{
 };
 
 mod accounts;
+#[cfg(target_os = "linux")]
+mod background;
 mod history;
 #[cfg(target_os = "linux")]
 mod hyprland;
@@ -1605,6 +1609,20 @@ impl BarState {
     pub fn new(opts: Options) -> Self {
         let compositor = detected_compositor(opts.mode);
         Self::with_compositor(opts, compositor)
+    }
+
+    /// The state of a newly launched bar. Asks the driver for the audio devices.
+    fn start(opts: Options, actions: &mpsc::UnboundedSender<BarAction>) -> Self {
+        let mut state = Self::new(opts);
+        #[cfg(windows)]
+        state.sync_shortcuts();
+        #[cfg(target_os = "linux")]
+        if state.compositor == Compositor::X11 {
+            state.refresh_x11();
+        }
+        state.audio_devices_loading = true;
+        let _ = actions.send(BarAction::RefreshAudioDevices);
+        state
     }
 
     fn with_compositor(opts: Options, compositor: Compositor) -> Self {
@@ -5082,6 +5100,12 @@ struct BarApp {
     last_tray_state: Option<TrayState>,
     keep_on_top: Option<bool>,
     quitting: bool,
+    /// Closing the window returns to `--background` instead of quitting.
+    background: bool,
+    /// Opened from the background for one approval, so it closes once that is answered.
+    close_after_confirm: bool,
+    /// The window is on its way back to the background, which handles any further events.
+    closing: bool,
     requested_size: Vec2,
     requested_at: Instant,
     resize_retries: u8,
@@ -5101,6 +5125,7 @@ struct BarApp {
 }
 
 impl BarApp {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn new(
         opts: Options,
@@ -5114,19 +5139,35 @@ impl BarApp {
         initial_position: Option<BarPosition>,
         tray: TrayHandle,
     ) -> Self {
-        let palette = Palette::for_theme(opts.bar_theme());
-        let mut state = BarState::new(opts);
-        #[cfg(windows)]
-        state.sync_shortcuts();
-        #[cfg(target_os = "linux")]
-        if state.compositor == Compositor::X11 {
-            state.refresh_x11();
-        }
-        state.audio_devices_loading = true;
-        let _ = actions.send(BarAction::RefreshAudioDevices);
-        if let Some(action) = state.initial_action() {
-            let _ = actions.send(action);
-        }
+        let state = BarState::start(opts, &actions);
+        Self::with_state(
+            state,
+            wordmark_light,
+            wordmark_dark,
+            mark,
+            actions,
+            events,
+            repaint,
+            state_path,
+            initial_position,
+            tray,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_state(
+        state: BarState,
+        wordmark_light: egui::TextureHandle,
+        wordmark_dark: egui::TextureHandle,
+        mark: egui::TextureHandle,
+        actions: mpsc::UnboundedSender<BarAction>,
+        events: mpsc::UnboundedReceiver<BarEvent>,
+        repaint: Arc<Mutex<Option<egui::Context>>>,
+        state_path: Option<PathBuf>,
+        initial_position: Option<BarPosition>,
+        tray: TrayHandle,
+    ) -> Self {
+        let palette = Palette::for_theme(state.base_opts.bar_theme());
         #[cfg(target_os = "linux")]
         let keep_on_top =
             (is_x11_window_session() && supports_above().unwrap_or(false)).then_some(false);
@@ -5148,6 +5189,9 @@ impl BarApp {
             tray,
             last_tray_state: Some(initial_tray),
             quitting: false,
+            background: false,
+            close_after_confirm: false,
+            closing: false,
             requested_size: Vec2::new(BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL),
             requested_at: Instant::now(),
             resize_retries: 0,
@@ -5251,6 +5295,11 @@ impl BarApp {
     }
 
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
+        if self.background && !visible {
+            self.closing = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         #[cfg(target_os = "linux")]
         match &mut self.wayland_bar {
             Some(WaylandBar::Hyprland(placement)) if visible => placement.show(),
@@ -5265,23 +5314,26 @@ impl BarApp {
     fn can_hide_window(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
-            self.wayland_bar.is_some() || !is_wayland_window_session()
+            self.background || self.wayland_bar.is_some() || !is_wayland_window_session()
         }
         #[cfg(not(target_os = "linux"))]
         true
     }
 
     fn can_minimize_to_tray(&self) -> bool {
-        self.tray.is_available() && self.can_hide_window()
+        self.background || (self.tray.is_available() && self.can_hide_window())
     }
 
     /// A session keeps running in the tray, but a pending approval needs its buttons on screen.
     fn show_for_confirm(&mut self, ctx: &egui::Context) {
         let Some(req) = &self.state.pending_confirm else {
             self.last_confirm_id = None;
+            if std::mem::take(&mut self.close_after_confirm) {
+                self.hide_to_tray(ctx);
+            }
             return;
         };
-        if self.last_confirm_id.as_ref() == Some(&req.command_id) {
+        if self.closing || self.last_confirm_id.as_ref() == Some(&req.command_id) {
             return;
         }
         self.last_confirm_id = Some(req.command_id.clone());
@@ -5339,7 +5391,9 @@ impl BarApp {
         {
             self.state.bar_visible = visible;
         }
-        while let Ok(event) = self.events.try_recv() {
+        while !self.closing
+            && let Ok(event) = self.events.try_recv()
+        {
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
             }
@@ -10388,6 +10442,9 @@ impl eframe::App for BarApp {
                 *slot = Some(ctx.clone());
             }
         }
+        if self.background && !self.quitting && ctx.input(|i| i.viewport().close_requested()) {
+            self.closing = true;
+        }
         self.drain_events(ctx);
         self.show_for_confirm(ctx);
         self.poll_usage(ctx);
@@ -10417,9 +10474,14 @@ impl eframe::App for BarApp {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            self.quitting = true;
             self.flush_settings(ctx);
-            self.dispatch(BarAction::Shutdown);
+            if self.background {
+                self.state.history.close();
+                self.state.bar_visible = false;
+            } else {
+                self.quitting = true;
+                self.dispatch(BarAction::Shutdown);
+            }
         }
         self.sync_tray();
     }
@@ -10431,7 +10493,9 @@ impl eframe::App for BarApp {
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
-        if let Some(WaylandBar::Hyprland(placement)) = &mut self.wayland_bar {
+        if let Some(WaylandBar::Hyprland(placement)) = &mut self.wayland_bar
+            && !self.closing
+        {
             placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
         }
         let now = Instant::now();
@@ -10523,6 +10587,9 @@ impl eframe::App for BarApp {
             let _ = self.state.settings.save_now();
         }
         self.position_tracker.flush_now();
+        if self.background && !self.quitting {
+            return;
+        }
         self.tray.shutdown();
         self.dispatch(BarAction::Shutdown);
     }
@@ -10543,84 +10610,72 @@ fn load_png(png: &[u8]) -> Result<egui::ColorImage> {
     ))
 }
 
-pub fn run(opts: Options, runtime: Handle) -> Result<()> {
-    crate::output::enable_bar_mode();
-    update::cleanup_staged_updates();
-    #[cfg(target_os = "linux")]
-    let opts = {
-        let mut opts = opts;
-        if detected_compositor(opts.mode) == Compositor::X11 {
-            opts.replies = Some(
-                tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
-            );
-        }
-        opts
-    };
-    let mut instance_guard = if opts.allow_multiple {
-        None
-    } else {
-        match single_instance::acquire_bar(&opts, &runtime)? {
-            AcquireOutcome::Primary(guard) => Some(guard),
-            AcquireOutcome::ActivatedExisting => {
-                eprintln!("freefall: control bar is already running; focusing existing window");
-                return Ok(());
-            }
-        }
-    };
+/// The parts of the control bar that outlive its window under `--background`.
+struct Host {
+    state: BarState,
+    actions: mpsc::UnboundedSender<BarAction>,
+    events: mpsc::UnboundedReceiver<BarEvent>,
+    tray: TrayHandle,
+    last_confirm_id: Option<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    quitting: bool,
+}
 
+type HostSlot = Rc<RefCell<Option<Host>>>;
+
+/// Hands the host back when the window closes.
+struct HostedBar {
+    app: Option<BarApp>,
+    host: HostSlot,
+}
+
+impl eframe::App for HostedBar {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.app
+            .as_ref()
+            .map_or([0.0; 4], |app| app.clear_color(visuals))
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(app) = &mut self.app {
+            app.logic(ctx, frame);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(app) = &mut self.app {
+            app.ui(ui, frame);
+        }
+    }
+
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        let Some(mut app) = self.app.take() else {
+            return;
+        };
+        app.on_exit(gl);
+        self.host.replace(Some(Host {
+            state: app.state,
+            actions: app.actions,
+            events: app.events,
+            tray: app.tray,
+            last_confirm_id: app.last_confirm_id,
+            quitting: app.quitting,
+        }));
+    }
+}
+
+/// Run the control bar window until it closes, taking the host from its slot and returning it.
+fn open_window(
+    host: &HostSlot,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] runtime: &Handle,
+    repaint: &Arc<Mutex<Option<egui::Context>>>,
+    event_loop_builder: Option<eframe::EventLoopBuilderHook>,
+    background: bool,
+) -> Result<()> {
     let icon = eframe::icon_data::from_png_bytes(brand::ICON)?;
     let wordmark_light = load_wordmark(BarTheme::Light)?;
     let wordmark_dark = load_wordmark(BarTheme::Dark)?;
     let mark = load_png(brand::ICON)?;
-    let trace = Trace::open(opts.trace.as_deref())?;
-    let (action_tx, action_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
-
-    if let Some(guard) = instance_guard.as_mut() {
-        let activate_tx = event_tx.clone();
-        let activate_repaint = repaint.clone();
-        if let Err(err) = guard.start_listener(
-            &runtime,
-            Arc::new(move || {
-                emit(&activate_tx, &activate_repaint, BarEvent::Activate);
-            }),
-        ) {
-            eprintln!("freefall: warning: single-instance listener unavailable: {err:#}");
-        }
-    }
-
-    let initial_tray = TrayState {
-        bar_visible: true,
-        connection: ConnectionState::Disconnected,
-        wake_word: opts.wake_word_enabled(),
-        wake_ready: false,
-        wake_available: opts.transport() == Transport::Rust,
-        update_available: false,
-    };
-    let tray_tx = event_tx.clone();
-    let tray_repaint = repaint.clone();
-    let tray = TrayHandle::start(
-        &runtime,
-        initial_tray,
-        Arc::new(move |cmd| {
-            emit(&tray_tx, &tray_repaint, BarEvent::Tray(cmd));
-        }),
-    );
-
-    let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-    #[cfg(windows)]
-    let hotkeys = windows_shortcuts::on_message(event_tx.clone(), repaint.clone());
-    let driver = spawn_driver(
-        &runtime,
-        opts.clone(),
-        trace,
-        action_rx,
-        event_tx,
-        repaint.clone(),
-        relaunch_after_exit.clone(),
-    );
-
     let initial_size = [BAR_WIDTH_COMPACT, BAR_HEIGHT_INITIAL];
     let state_path = bar_state_path();
     let restored_position = if is_wayland_window_session() {
@@ -10651,19 +10706,18 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         viewport = viewport.with_position(pos);
     }
     let native_options = eframe::NativeOptions {
-        #[cfg(windows)]
-        event_loop_builder: Some(hotkeys),
+        event_loop_builder,
         viewport,
         ..Default::default()
     };
 
-    let palette = Palette::for_theme(opts.bar_theme());
-    let shutdown_tx = action_tx.clone();
     #[cfg(target_os = "linux")]
     let compositor = is_wayland_window_session().then(current_compositor);
     #[cfg(target_os = "linux")]
     let bar_runtime = runtime.clone();
-    let ui_result = eframe::run_native(
+    let repaint = repaint.clone();
+    let slot = host.clone();
+    eframe::run_native(
         "freefall",
         native_options,
         Box::new(move |cc| {
@@ -10679,7 +10733,22 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 window.set_corner_preference(CornerPreference::DoNotRound);
                 window.set_border_color(None);
             }
-            configure_visuals(&cc.egui_ctx, &palette);
+            let Host {
+                mut state,
+                actions,
+                events,
+                tray,
+                last_confirm_id,
+                ..
+            } = slot.take().context("The control bar is already open")?;
+            // In the background only `--toggle` connects.
+            if !background && let Some(action) = state.initial_action() {
+                let _ = actions.send(action);
+            }
+            configure_visuals(
+                &cc.egui_ctx,
+                &Palette::for_theme(state.base_opts.bar_theme()),
+            );
             crate::fonts::install(&cc.egui_ctx);
             let wordmark_light = cc.egui_ctx.load_texture(
                 "freefall-wordmark-light",
@@ -10696,19 +10765,21 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                 mark,
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
             );
-            #[cfg_attr(not(any(windows, target_os = "linux")), allow(unused_mut))]
-            let mut app = BarApp::new(
-                opts,
+            let mut app = BarApp::with_state(
+                state,
                 wordmark_light,
                 wordmark_dark,
                 mark,
-                action_tx,
-                event_rx,
+                actions,
+                events,
                 repaint,
                 state_path,
                 initial_position,
                 tray,
             );
+            app.background = background;
+            app.close_after_confirm = background && app.state.pending_confirm.is_some();
+            app.last_confirm_id = last_confirm_id;
             #[cfg(target_os = "linux")]
             {
                 app.wayland_bar = match compositor {
@@ -10730,20 +10801,152 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
                     app.state.base_opts.bar_corner_radius(),
                 );
             }
-            Ok(Box::new(app))
+            Ok(Box::new(HostedBar {
+                app: Some(app),
+                host: slot,
+            }))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("Native control bar failed: {e}"))
+}
+
+pub fn run(opts: Options, runtime: Handle) -> Result<()> {
+    crate::output::enable_bar_mode();
+    update::cleanup_staged_updates();
+    #[cfg(target_os = "linux")]
+    let opts = {
+        let mut opts = opts;
+        if detected_compositor(opts.mode) == Compositor::X11 {
+            opts.replies = Some(
+                tokio::sync::watch::channel(crate::x11_overlay::replies::Preferences::load()).0,
+            );
+        }
+        opts
+    };
+    let mut instance_guard = if opts.allow_multiple {
+        None
+    } else {
+        let request = if opts.toggle {
+            Request::Toggle
+        } else if opts.background {
+            Request::Keep
+        } else {
+            Request::Show
+        };
+        match single_instance::acquire_bar(&opts, &runtime, request)? {
+            AcquireOutcome::Primary(guard) => Some(guard),
+            AcquireOutcome::ActivatedExisting => {
+                eprintln!(
+                    "freefall: control bar is already running; {}",
+                    match request {
+                        Request::Show => "focusing existing window",
+                        Request::Toggle => "starting or stopping its session",
+                        Request::Keep => "leaving it as it is",
+                    }
+                );
+                return Ok(());
+            }
+        }
+    };
+
+    let background = opts.background || opts.toggle;
+    let trace = Trace::open(opts.trace.as_deref())?;
+    let (action_tx, action_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let repaint: Arc<Mutex<Option<egui::Context>>> = Arc::new(Mutex::new(None));
+
+    if let Some(guard) = instance_guard.as_mut() {
+        let activate_tx = event_tx.clone();
+        let activate_repaint = repaint.clone();
+        if let Err(err) = guard.start_listener(
+            &runtime,
+            Arc::new(move |request| {
+                let event = match request {
+                    Request::Show => BarEvent::Activate,
+                    Request::Toggle => BarEvent::Tray(TrayCommand::ToggleSession),
+                    Request::Keep => return,
+                };
+                emit(&activate_tx, &activate_repaint, event);
+            }),
+        ) {
+            eprintln!("freefall: warning: single-instance listener unavailable: {err:#}");
+        }
+    }
+
+    let initial_tray = TrayState {
+        bar_visible: !background,
+        connection: ConnectionState::Disconnected,
+        wake_word: opts.wake_word_enabled(),
+        wake_ready: false,
+        wake_available: opts.transport() == Transport::Rust,
+        update_available: false,
+    };
+    let tray_tx = event_tx.clone();
+    let tray_repaint = repaint.clone();
+    let tray = TrayHandle::start(
+        &runtime,
+        initial_tray,
+        Arc::new(move |cmd| {
+            emit(&tray_tx, &tray_repaint, BarEvent::Tray(cmd));
         }),
     );
 
-    let _ = shutdown_tx.send(BarAction::Shutdown);
+    let relaunch_after_exit: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+    #[cfg(windows)]
+    let hotkeys = windows_shortcuts::on_message(event_tx.clone(), repaint.clone());
+    let driver = spawn_driver(
+        &runtime,
+        opts.clone(),
+        trace,
+        action_rx,
+        event_tx,
+        repaint.clone(),
+        relaunch_after_exit.clone(),
+    );
+
+    let host = Host {
+        state: BarState::start(opts.clone(), &action_tx),
+        actions: action_tx.clone(),
+        events: event_rx,
+        tray,
+        last_confirm_id: None,
+        quitting: false,
+    };
+    #[cfg(windows)]
+    let event_loop_builder = Some(hotkeys);
+    #[cfg(not(windows))]
+    let event_loop_builder = None;
+    let ui_result = if background {
+        #[cfg(target_os = "linux")]
+        {
+            background::run(host, opts.toggle, &runtime, &repaint)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(())
+    } else {
+        open_window(
+            &Rc::new(RefCell::new(Some(host))),
+            &runtime,
+            &repaint,
+            event_loop_builder,
+            false,
+        )
+    };
+
+    let _ = action_tx.send(BarAction::Shutdown);
     runtime.block_on(async {
         let _ = tokio::time::timeout(Duration::from_secs(5), driver).await;
     });
     drop(instance_guard);
 
     if let Some(relaunch_path) = relaunch_after_exit.lock().unwrap().take() {
-        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        // Replaying `--toggle` would start a session nobody asked for.
+        let args = std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--toggle" && arg != "--background")
+            .chain(background.then(|| "--background".into()));
         if let Err(err) = std::process::Command::new(&relaunch_path)
-            .args(&args)
+            .args(args)
             .spawn()
         {
             eprintln!(
@@ -10753,7 +10956,7 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
         }
     }
 
-    ui_result.map_err(|e| anyhow::anyhow!("Native control bar failed: {e}"))
+    ui_result
 }
 
 #[cfg(test)]
