@@ -278,6 +278,8 @@ bind = SUPER SHIFT, F, exec, freefall --mode linux --bar --toggle
 - The pill takes no focus and lets clicks through. It is not a window, so a "close active window" shortcut never reaches it. It needs a compositor with wlr-layer-shell, such as Hyprland or Sway; GNOME has none, so sessions run there without it. X11 sessions are not supported.
 - Open the full controls from the tray icon or with `freefall --mode linux --bar`. Minimizing them with **−** or your close-window shortcut returns to the background. They also open when an action needs your approval or sign-in needs a code or fails. **×** and the tray menu quit Freefall.
 - To have Freefall ready before the first press, run `freefall --mode linux --bar --background` at login. It starts without connecting, even with auto-connect on. Usage reminders appear only while the controls are open.
+- The wake word controls the same session as the key. Turn it on with `--wake-word`, in **Settings → Wake**, or from the tray menu.
+- On Hyprland and Umbriel, a bar started with a plain `--bar` shows the same pill while it is minimized to the tray.
 
 ### 3. Run from the terminal with voice and text (`--mic --interactive`)
 

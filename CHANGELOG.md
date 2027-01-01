@@ -7,6 +7,10 @@ All notable changes to Freefall are documented in this file.
 ### Added
 - On Linux with Wayland, `--bar --background` runs Freefall with no window. A tiny click-through pill at the bottom of the screen appears only during a session, and never takes focus or reacts to the compositor's close shortcut. Open the full controls from the tray or with a plain `--bar`. Minimizing them or using the close shortcut returns to the background.
 - On Linux with Wayland, `--bar --toggle` starts or stops a session from a compositor key binding, launching Freefall in the background if needed.
+- On Hyprland and Umbriel, a control bar minimized to the tray shows the same pill during a session, whether the wake word, a key binding or the tray started it.
+
+### Fixed
+- Saying the stop phrase no longer shows a warning, which the background pill displayed as a failed session.
 
 ## [0.28.0]
 

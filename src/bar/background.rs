@@ -83,6 +83,41 @@ fn view(state: &BarState, notice: &Notice) -> View {
     }
 }
 
+/// The pill of a plain `--bar`, whose window is only parked while it is in the tray.
+pub(super) struct ParkedPill {
+    pill: Pill,
+    notice: Notice,
+}
+
+impl ParkedPill {
+    pub(super) fn start(runtime: &Handle) -> Self {
+        Self {
+            pill: Pill::start(runtime),
+            notice: Notice::default(),
+        }
+    }
+
+    /// Call after every event, so that a session failing at once still shows its error. Returns
+    /// when to call again to clear that error.
+    pub(super) fn sync(&mut self, state: &BarState) -> Option<Duration> {
+        let now = Instant::now();
+        let shown = parked_view(state, &mut self.notice, now);
+        self.pill.show(shown);
+        let (_, until) = self.notice.shown.as_ref()?;
+        Some(until.saturating_duration_since(now))
+    }
+}
+
+/// The open window shows the same state, so the pill is only for a parked one.
+fn parked_view(state: &BarState, notice: &mut Notice, now: Instant) -> View {
+    if state.bar_visible {
+        *notice = Notice::default();
+        return View::Hidden;
+    }
+    notice.observe(state, now);
+    view(state, notice)
+}
+
 impl Host {
     fn apply(&mut self, event: BarEvent) -> Option<Next> {
         let effect = self.state.apply_bar_event(event)?;
@@ -208,7 +243,12 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
-    use crate::{bar::ConfirmRequest, options::Options, session::SessionEvent, tray::TrayHandle};
+    use crate::{
+        bar::{ConfirmRequest, voice_stop_status},
+        options::Options,
+        session::SessionEvent,
+        tray::TrayHandle,
+    };
 
     fn host() -> (Host, mpsc::UnboundedReceiver<BarAction>) {
         let opts = Options::parse_from(["freefall", "--mode", "linux", "--bar", "--background"]);
@@ -277,6 +317,46 @@ mod tests {
         );
         notice.observe(&host.state, start + NOTICE_DURATION);
         assert_eq!(view(&host.state, &notice), View::Hidden);
+    }
+
+    #[test]
+    fn stopping_by_voice_leaves_no_notice() {
+        let (mut host, _sent) = host();
+        let mut notice = Notice::default();
+        host.apply(state(ConnectionState::Connected));
+        notice.observe(&host.state, Instant::now());
+        host.apply(state(ConnectionState::Disconnected));
+        notice.observe(&host.state, Instant::now());
+        host.apply(BarEvent::Session(voice_stop_status("stop freefall")));
+        notice.observe(&host.state, Instant::now());
+        assert_eq!(view(&host.state, &notice), View::Hidden);
+    }
+
+    #[test]
+    fn a_parked_window_shows_sessions_on_the_pill() {
+        let (mut host, _sent) = host();
+        let mut notice = Notice::default();
+        let now = Instant::now();
+        host.apply(state(ConnectionState::Connecting));
+        host.state.bar_visible = true;
+        assert_eq!(parked_view(&host.state, &mut notice, now), View::Hidden);
+        host.state.bar_visible = false;
+        assert_eq!(parked_view(&host.state, &mut notice, now), View::Connecting);
+
+        host.apply(state(ConnectionState::Disconnected));
+        host.apply(BarEvent::Session(SessionEvent::Status {
+            text: "Session error".into(),
+            tone: Tone::Error,
+        }));
+        assert_eq!(
+            parked_view(&host.state, &mut notice, now),
+            View::Notice("Session error".into())
+        );
+        // Opening the window shows the error there, so parking it again does not repeat it.
+        host.state.bar_visible = true;
+        assert_eq!(parked_view(&host.state, &mut notice, now), View::Hidden);
+        host.state.bar_visible = false;
+        assert_eq!(parked_view(&host.state, &mut notice, now), View::Hidden);
     }
 
     #[test]

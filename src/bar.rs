@@ -3583,6 +3583,14 @@ impl DriverPrefs {
     }
 }
 
+/// A requested stop, like the stop button, so it is not reported as a problem.
+fn voice_stop_status(phrase: &str) -> SessionEvent {
+    SessionEvent::Status {
+        text: format!("Heard “{phrase}” — session stopped, input released, overlay cleared"),
+        tone: Tone::Info,
+    }
+}
+
 fn start_session(
     session_opts: Options,
     prebuilt_backend: Option<Backend>,
@@ -4017,13 +4025,7 @@ fn spawn_driver(
                                 emit_session(
                                     &events,
                                     &repaint,
-                                    SessionEvent::Status {
-                                        text: format!(
-                                            "Heard “{}” — session stopped, input released, overlay cleared",
-                                            det.phrase
-                                        ),
-                                        tone: Tone::Warning,
-                                    },
+                                    voice_stop_status(&det.phrase),
                                 );
                             }
                             _ => {}
@@ -5114,6 +5116,8 @@ struct BarApp {
     keep_prompt_focus: bool,
     #[cfg(target_os = "linux")]
     wayland_bar: Option<WaylandBar>,
+    #[cfg(target_os = "linux")]
+    parked_pill: Option<background::ParkedPill>,
     mic_smoother: MicLevelSmoother,
     last_confirm_id: Option<String>,
     copied_until: Option<(&'static str, Instant)>,
@@ -5199,6 +5203,8 @@ impl BarApp {
             keep_prompt_focus: false,
             #[cfg(target_os = "linux")]
             wayland_bar: None,
+            #[cfg(target_os = "linux")]
+            parked_pill: None,
             mic_smoother: MicLevelSmoother::default(),
             last_confirm_id: None,
             copied_until: None,
@@ -5397,7 +5403,19 @@ impl BarApp {
             if let Some(effect) = self.state.apply_bar_event(event) {
                 self.apply_effect(ctx, effect);
             }
+            self.sync_parked_pill(ctx);
         }
+    }
+
+    fn sync_parked_pill(&mut self, ctx: &egui::Context) {
+        #[cfg(target_os = "linux")]
+        if let Some(pill) = &mut self.parked_pill
+            && let Some(clear_in) = pill.sync(&self.state)
+        {
+            ctx.request_repaint_after(clear_in);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = ctx;
     }
 
     fn status_text(&self, now: Instant) -> Option<RichText> {
@@ -10484,6 +10502,7 @@ impl eframe::App for BarApp {
             }
         }
         self.sync_tray();
+        self.sync_parked_pill(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -10792,6 +10811,10 @@ fn open_window(
                     ))),
                     _ => None,
                 };
+                // In the background the window closes instead, and the pill is already there.
+                if !background && app.wayland_bar.is_some() {
+                    app.parked_pill = Some(background::ParkedPill::start(&bar_runtime));
+                }
             }
             #[cfg(windows)]
             if let Some(window) = cc.winit_window() {
