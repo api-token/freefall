@@ -11,7 +11,8 @@ use std::{
 };
 
 use eframe::egui;
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::oneshot};
+use wayland_client::Connection;
 
 use super::{BarAction, BarEvent, BarState, Host, open_window};
 use crate::{
@@ -112,14 +113,20 @@ impl Host {
         new_confirm
     }
 
-    async fn wait(&mut self, pill: &Pill) -> Next {
+    async fn wait(&mut self, pill: &Pill, compositor: &mut oneshot::Receiver<()>) -> Next {
         let mut notice = Notice::default();
+        let mut last_tray = None;
         loop {
             notice.observe(&self.state, Instant::now());
             pill.show(view(&self.state, &notice));
-            self.tray.update(self.state.tray_state());
+            let tray = self.state.tray_state();
+            if last_tray != Some(tray) {
+                self.tray.update(tray);
+                last_tray = Some(tray);
+            }
             let expiry = notice.shown.as_ref().map(|(_, until)| *until);
             tokio::select! {
+                _ = &mut *compositor => return Next::Quit,
                 event = self.events.recv() => {
                     let Some(event) = event else { return Next::Quit };
                     if let Some(next) = self.handle(event) {
@@ -132,6 +139,16 @@ impl Host {
     }
 }
 
+/// Drops `alive` when the Wayland compositor exits. Without a window nothing else would notice, and
+/// the instance lock would keep later key presses from reaching a new compositor.
+fn watch_compositor(conn: Connection, alive: oneshot::Sender<()>) {
+    std::thread::spawn(move || {
+        let _alive = alive;
+        let mut queue = conn.new_event_queue::<()>();
+        while queue.blocking_dispatch(&mut ()).is_ok() {}
+    });
+}
+
 pub(super) fn run(
     mut host: Host,
     start_session: bool,
@@ -139,12 +156,21 @@ pub(super) fn run(
     repaint: &Arc<Mutex<Option<egui::Context>>>,
 ) {
     let pill = Pill::start(runtime);
+    let (alive, mut compositor) = oneshot::channel();
+    // Held until the end on X11, which has nothing to watch.
+    let _alive = match Connection::connect_to_env() {
+        Ok(conn) => {
+            watch_compositor(conn, alive);
+            None
+        }
+        Err(_) => Some(alive),
+    };
     if start_session {
         host.apply(BarEvent::ToggleSession);
     }
     loop {
         host.state.bar_visible = false;
-        if runtime.block_on(host.wait(&pill)) == Next::Quit {
+        if runtime.block_on(host.wait(&pill, &mut compositor)) == Next::Quit {
             break;
         }
         // The open window shows the same state.

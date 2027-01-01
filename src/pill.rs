@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use tiny_skia::{FillRule, Pixmap, Stroke, Transform};
 use tokio::{runtime::Handle, sync::watch, time::sleep};
 use wayland_client::{
@@ -45,6 +45,7 @@ use crate::{
 
 const NAMESPACE: &str = "freefall-pill";
 const FRAME: Duration = Duration::from_millis(33);
+const REOPEN_DELAY: Duration = Duration::from_millis(500);
 const HEIGHT: u32 = 22;
 const WIDTH: u32 = 56;
 const BOTTOM_MARGIN: i32 = 10;
@@ -93,10 +94,8 @@ impl Pill {
 
 /// The surface exists only while there is something to show. Ends when `Pill` is dropped.
 async fn serve(mut updates: watch::Receiver<View>) {
-    loop {
-        if *updates.borrow_and_update() != View::Hidden
-            && let Err(err) = present(&updates).await
-        {
+    while updates.wait_for(|view| *view != View::Hidden).await.is_ok() {
+        if let Err(err) = present(&updates).await {
             // The session itself is unaffected, so wait for the next one.
             eprintln!("[PILL] {err:#}");
             if updates
@@ -106,18 +105,14 @@ async fn serve(mut updates: watch::Receiver<View>) {
             {
                 return;
             }
-            continue;
         }
-        if updates.has_changed().is_ok_and(|changed| changed) {
-            continue;
-        }
-        if updates.changed().await.is_err() {
+        if updates.has_changed().is_err() {
             return;
         }
     }
 }
 
-/// Draw until the pill is hidden or needs another size.
+/// Draw until the pill is hidden or needs another surface.
 async fn present(updates: &watch::Receiver<View>) -> Result<()> {
     let size = logical_size(&updates.borrow())?;
     let mut surface = Surface::open(size)?;
@@ -127,6 +122,12 @@ async fn present(updates: &watch::Receiver<View>) -> Result<()> {
         let view = updates.borrow().clone();
         // A closed channel means the app is quitting.
         if view == View::Hidden || updates.has_changed().is_err() || logical_size(&view)? != size {
+            return Ok(());
+        }
+        if surface.state.closed {
+            // Its monitor went away. Move to another one.
+            drop(surface);
+            sleep(REOPEN_DELAY).await;
             return Ok(());
         }
         let now = Instant::now();
@@ -319,8 +320,9 @@ impl Surface {
     }
 
     fn commit(&mut self, mut frame: Pixmap) -> Result<()> {
-        ensure!(!self.state.closed, "The compositor closed the session pill");
-        if self.last.as_ref() == Some(&frame) {
+        // A configure takes effect on the next commit, so it needs one even without a new frame.
+        let configured = std::mem::take(&mut self.state.configured);
+        if !configured && self.last.as_ref() == Some(&frame) {
             return Ok(());
         }
         self.last = Some(frame.clone());

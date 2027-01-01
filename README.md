@@ -259,8 +259,8 @@ bind = SUPER SHIFT, F, exec, freefall --mode linux --bar --toggle
 
 - Nothing is on screen between sessions. During one, a 56×22 pill sits at the bottom center of the focused monitor, with pulsing dots while connecting and live microphone levels once connected. A failed session shows its error there for six seconds.
 - The pill takes no focus and lets clicks through. It is not a window, so a "close active window" shortcut never reaches it. It needs a compositor with wlr-layer-shell, such as Hyprland or Sway; GNOME has none, so sessions run there without it.
-- Open the full controls from the tray icon or with `freefall --mode linux --bar`. Closing them returns to the background. They also open when an action needs your approval or sign-in needs a code. Quit from the tray menu.
-- To have Freefall ready before the first press, run `freefall --mode linux --bar --background` at login. It starts without connecting.
+- Open the full controls from the tray icon or with `freefall --mode linux --bar`. Minimizing them with **−** or your close-window shortcut returns to the background. They also open when an action needs your approval or sign-in needs a code. **×** and the tray menu quit Freefall.
+- To have Freefall ready before the first press, run `freefall --mode linux --bar --background` at login. It starts without connecting, even with auto-connect on.
 
 Add `--idle-timeout 180` to disconnect after three minutes of inactivity and leave the bar ready to reconnect. The timer starts when the session connects. Speech in either direction, input in the bar, messages and Skydive actions restart it. The countdown pauses while an action runs. Screen updates, shared system audio and wait commands do not extend the session. Speech detection runs locally on existing audio streams and works with Wake off.
 

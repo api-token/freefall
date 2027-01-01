@@ -2437,9 +2437,11 @@ impl BarState {
         Some(BarAction::Disconnect)
     }
 
-    /// Action to dispatch immediately when the bar opens (for `--auto-connect`).
+    /// Action to dispatch immediately when the bar opens (for `--auto-connect`). In the background,
+    /// only `--toggle` connects.
     pub fn initial_action(&mut self) -> Option<BarAction> {
-        if self.base_opts.auto_connect() {
+        let background = self.base_opts.background || self.base_opts.toggle;
+        if self.base_opts.auto_connect() && !background {
             self.connect_action()
         } else {
             None
@@ -5300,10 +5302,8 @@ impl BarApp {
     }
 
     fn set_window_visible(&mut self, ctx: &egui::Context, visible: bool) {
-        if self.background {
-            if !visible {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+        if self.background && !visible {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
         #[cfg(target_os = "linux")]
@@ -10494,7 +10494,10 @@ impl eframe::App for BarApp {
         self.drain_events(&ctx);
 
         #[cfg(target_os = "linux")]
-        if let Some(WaylandBar::Hyprland(placement)) = &mut self.wayland_bar {
+        if let Some(WaylandBar::Hyprland(placement)) = &mut self.wayland_bar
+            // Here a hidden window is closing, so there is nothing to park.
+            && (self.state.bar_visible || !self.background)
+        {
             placement.observe_ui(self.state.bar_visible, ui.max_rect().size());
         }
         let now = Instant::now();
@@ -10616,6 +10619,7 @@ struct Host {
     events: mpsc::UnboundedReceiver<BarEvent>,
     tray: TrayHandle,
     last_confirm_id: Option<String>,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     quitting: bool,
 }
 
@@ -10665,7 +10669,7 @@ impl eframe::App for HostedBar {
 /// Run the control bar window until it closes, taking the host from its slot and returning it.
 fn open_window(
     host: &HostSlot,
-    runtime: &Handle,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] runtime: &Handle,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
     event_loop_builder: Option<eframe::EventLoopBuilderHook>,
     background: bool,
@@ -10931,9 +10935,13 @@ pub fn run(opts: Options, runtime: Handle) -> Result<()> {
     drop(instance_guard);
 
     if let Some(relaunch_path) = relaunch_after_exit.lock().unwrap().take() {
-        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        // Replaying `--toggle` would start a session nobody asked for.
+        let args = std::env::args_os()
+            .skip(1)
+            .filter(|arg| arg != "--toggle" && arg != "--background")
+            .chain(background.then(|| "--background".into()));
         if let Err(err) = std::process::Command::new(&relaunch_path)
-            .args(&args)
+            .args(args)
             .spawn()
         {
             eprintln!(
