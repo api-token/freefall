@@ -13,8 +13,9 @@ use std::{
 use eframe::egui;
 use tokio::runtime::Handle;
 
-use super::{BarAction, BarEvent, BarState, Host, SignInUiState, open_window};
+use super::{BarAction, BarEvent, BarState, Host, open_window};
 use crate::{
+    auth::SignInProgress,
     ink::Tone,
     pill::{Pill, View},
     session::ConnectionState,
@@ -88,8 +89,19 @@ impl Host {
         }
     }
 
-    /// Approvals and sign-in need buttons, which the pill does not have.
-    fn needs_window(&mut self) -> bool {
+    /// Apply an event. Approvals and sign-in codes need the window, which the pill cannot replace.
+    /// Each asks once, so closing the window on one keeps it closed.
+    fn handle(&mut self, event: BarEvent) -> Option<Next> {
+        let sign_in_code = matches!(
+            event,
+            BarEvent::SignInProgress(SignInProgress::DeviceCode { .. })
+        );
+        let next = self.apply(event);
+        let new_confirm = self.take_new_confirm();
+        next.or_else(|| (sign_in_code || new_confirm).then_some(Next::OpenWindow))
+    }
+
+    fn take_new_confirm(&mut self) -> bool {
         let confirm = self
             .state
             .pending_confirm
@@ -97,7 +109,7 @@ impl Host {
             .map(|req| req.command_id.clone());
         let new_confirm = confirm.is_some() && confirm != self.last_confirm_id;
         self.last_confirm_id = confirm;
-        new_confirm || matches!(self.state.sign_in, SignInUiState::DeviceCode { .. })
+        new_confirm
     }
 
     async fn wait(&mut self, pill: &Pill) -> Next {
@@ -110,11 +122,8 @@ impl Host {
             tokio::select! {
                 event = self.events.recv() => {
                     let Some(event) = event else { return Next::Quit };
-                    if let Some(next) = self.apply(event) {
+                    if let Some(next) = self.handle(event) {
                         return next;
-                    }
-                    if self.needs_window() {
-                        return Next::OpenWindow;
                     }
                 }
                 () = async { tokio::time::sleep_until(expiry.unwrap().into()).await }, if expiry.is_some() => {}
@@ -239,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn the_window_opens_on_request_and_once_per_approval() {
+    fn the_window_opens_on_request_and_once_per_approval_or_sign_in_code() {
         let (mut host, _sent) = host();
         assert_eq!(host.apply(BarEvent::Activate), Some(Next::OpenWindow));
         assert_eq!(
@@ -251,13 +260,20 @@ mod tests {
             Some(Next::Quit)
         );
 
-        assert!(!host.needs_window());
+        assert!(!host.take_new_confirm());
         host.state.pending_confirm = Some(ConfirmRequest {
             command_id: "one".into(),
             title: "Delete?".into(),
             detail: None,
         });
-        assert!(host.needs_window());
-        assert!(!host.needs_window());
+        assert!(host.take_new_confirm());
+        assert!(!host.take_new_confirm());
+
+        let code = BarEvent::SignInProgress(SignInProgress::DeviceCode {
+            user_code: "ABCD".into(),
+            verification_url: "https://example.com".into(),
+        });
+        assert_eq!(host.handle(code), Some(Next::OpenWindow));
+        assert_eq!(host.handle(BarEvent::LiveMic(None)), None);
     }
 }
