@@ -15,7 +15,7 @@ use eframe::egui;
 use tokio::{runtime::Handle, sync::oneshot};
 use wayland_client::Connection;
 
-use super::{BarAction, BarEvent, BarState, Host, is_wayland_window_session, open_window};
+use super::{BarAction, BarEvent, BarState, Host, open_window};
 use crate::{
     auth::SignInProgress,
     ink::Tone,
@@ -165,19 +165,15 @@ pub(super) fn run(
     runtime: &Handle,
     repaint: &Arc<Mutex<Option<egui::Context>>>,
 ) -> Result<()> {
-    let (alive, mut compositor) = oneshot::channel();
-    // Held until the end on X11, which has nothing to watch.
-    let _alive = match Connection::connect_to_env() {
-        Ok(conn) => {
-            watch_compositor(conn, alive);
-            None
-        }
-        Err(err) if is_wayland_window_session() => {
+    let conn = match Connection::connect_to_env() {
+        Ok(conn) => conn,
+        Err(err) => {
             host.tray.shutdown();
-            return Err(err).context("Could not reach the Wayland compositor");
+            return Err(err).context("--background and --toggle need a Wayland session");
         }
-        Err(_) => Some(alive),
     };
+    let (alive, mut compositor) = oneshot::channel();
+    watch_compositor(conn, alive);
     let pill = Pill::start(runtime);
     if start_session {
         host.apply(BarEvent::Tray(TrayCommand::ToggleSession));
